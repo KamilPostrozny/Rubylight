@@ -317,11 +317,16 @@ fn webos_standard_surround_opus(audio: AudioConfiguration) -> bool {
 /// lets `receive_decode_priority` raise `VideoRecv` to the decode nice level (-8). Legacy NDL v1
 /// (`legacy == true`) blocks in `play_video` while full and keeps its dedicated `VideoDec` thread
 /// so `VideoRecv` stays free to drain small socket buffers.
+///
+/// HEVC omits `CAPABILITY_REFERENCE_FRAME_INVALIDATION_HEVC` so the host receives
+/// `x-nv-video[0].maxNumReferenceFrames:1` (instead of `0`, which lets hosts allocate up to 16
+/// reference frames) while keeping `x-nv-video[0].videoEncoderSlicesPerFrame:1` (top byte 0).
+/// Holding a multi-frame DPB adds decode latency on LG's NDL/Starfish HEVC hardware decoder;
+/// single-reference encoding trades RFI for IDR recovery on loss (the same choice Aurora makes
+/// on NDL). H.264 keeps key frames as on desktop; AV1 keeps RFI.
 fn webos_video_capabilities(legacy: bool) -> u32 {
     let direct = if legacy { 0 } else { CAPABILITY_DIRECT_SUBMIT };
-    direct
-        | CAPABILITY_REFERENCE_FRAME_INVALIDATION_HEVC
-        | CAPABILITY_REFERENCE_FRAME_INVALIDATION_AV1
+    direct | CAPABILITY_REFERENCE_FRAME_INVALIDATION_AV1
 }
 
 /// Audio renderer capabilities on webOS: NDL v2 (`!legacy`) submits directly from `AudioRecv`;
@@ -1143,6 +1148,7 @@ fn connect(
     } else {
         None
     };
+    let video_capabilities = webos_video_capabilities(legacy_ndl);
     let launch = LaunchRequest {
         app_id: request.app.id,
         app_uuid: request.app.uuid.clone(),
@@ -1166,6 +1172,9 @@ fn connect(
         virtual_display_dpi: settings.virtual_display_dpi,
         host_display: settings.host_display.into(),
         gamepad: emulated_controller.map(str::to_owned),
+        // Only ask for acknowledged LTR frames when the offered codec can negotiate RFI;
+        // otherwise a host like Moonshine reserves 2 extra DPB slots that will never be acked.
+        acked_ltr: decoder_supports_rfi(offer.formats, video_capabilities),
         // A host that follows a game's start keeps its desktop behind the curtain until then.
         launch_curtain: role == AppRole::Stream,
         // So the PC takes a changed bitrate as it takes the start's, and a reconnect keeps it.
@@ -1286,8 +1295,9 @@ fn connect(
         // queues, so submitting directly from the receive threads avoids the extra queue and
         // wakeup hop per frame/packet and lets `receive_decode_priority` raise VideoRecv to the
         // decode nice level (-8). Legacy NDL v1 keeps the queued threads because its play call
-        // blocks while full. HEVC and AV1 also recover with reference frame invalidation.
-        video_capabilities: webos_video_capabilities(legacy_ndl),
+        // blocks while full. HEVC uses a single reference frame (no RFI) and 1 slice/frame so
+        // LG's hardware decoder avoids multi-frame DPB buffering; AV1 keeps RFI.
+        video_capabilities,
         audio_capabilities: webos_audio_capabilities(legacy_ndl),
         // webOS NDL hardware Opus accepts the standard 4-stream / 2-coupled 5.1 layout directly;
         // asking for standard surround avoids the software Opus repacker (~40% of a TV core)
@@ -2122,10 +2132,10 @@ mod tests {
     }
 
     #[test]
-    fn webos_capabilities_enable_direct_submit_only_on_ndl_v2_and_keep_rfi() {
+    fn webos_capabilities_enable_direct_submit_only_on_ndl_v2_and_rfi_only_for_av1() {
         let v2_video = webos_video_capabilities(false);
         assert_ne!(v2_video & CAPABILITY_DIRECT_SUBMIT, 0);
-        assert_ne!(v2_video & CAPABILITY_REFERENCE_FRAME_INVALIDATION_HEVC, 0);
+        assert_eq!(v2_video & CAPABILITY_REFERENCE_FRAME_INVALIDATION_HEVC, 0);
         assert_ne!(v2_video & CAPABILITY_REFERENCE_FRAME_INVALIDATION_AV1, 0);
         assert_eq!(v2_video & CAPABILITY_REFERENCE_FRAME_INVALIDATION_AVC, 0);
         assert_ne!(webos_audio_capabilities(false) & CAPABILITY_DIRECT_SUBMIT, 0);
@@ -2133,5 +2143,73 @@ mod tests {
         let legacy_video = webos_video_capabilities(true);
         assert_eq!(legacy_video & CAPABILITY_DIRECT_SUBMIT, 0);
         assert_eq!(webos_audio_capabilities(true) & CAPABILITY_DIRECT_SUBMIT, 0);
+    }
+
+    #[test]
+    fn webos_hevc_requests_single_reference_frame_and_single_slice() {
+        let caps = webos_video_capabilities(false);
+        assert_eq!(caps & CAPABILITY_REFERENCE_FRAME_INVALIDATION_HEVC, 0);
+        assert_eq!(caps & CAPABILITY_REFERENCE_FRAME_INVALIDATION_AVC, 0);
+        assert_ne!(caps & CAPABILITY_REFERENCE_FRAME_INVALIDATION_AV1, 0);
+        assert_eq!((caps >> 24) as u8, 0);
+
+        let stream = StreamConfig {
+            width: 3840,
+            height: 2160,
+            fps: 120,
+            bitrate_kbps: 130_000,
+            packet_size: 1392,
+            client_refresh_rate_x100: 12000,
+            video_capabilities: caps,
+            ..Default::default()
+        };
+        for format in [VIDEO_FORMAT_H265, VIDEO_FORMAT_H265_MAIN10] {
+            assert!(!decoder_supports_rfi(format, caps));
+            let params = SdpParams {
+                config: &stream,
+                app_version: [7, 1, 431, -1],
+                address: "10.42.0.71".parse().unwrap(),
+                video_port: 47998,
+                negotiated_video_format: format,
+                video_capabilities: caps,
+                encryption_supported: 0,
+                encryption_requested: 0,
+                mic_port: 0,
+                mic_single_pkcs7: false,
+                high_quality_surround_supported: false,
+                pyrowave_records_enabled: false,
+                hdr_format: 0,
+                hdr_formats_offered: 0,
+                packed_hdr10_plus_offered: false,
+                audio_codec: 0,
+                audio_codecs_offered: 0,
+                audio_codec_accept: None,
+                video_fec_percentage: None,
+                max_video_packet: 0,
+                capture_timing: false,
+                host_control_messages: &[],
+                host_feature_flags: 0,
+                fec_gf16_offered: false,
+                wifi_keepawake_offered: false,
+                hires_pcm_offered: None,
+                cipher_mask_offered: 0,
+            };
+            let sdp = generate(&params);
+            assert!(
+                sdp.text
+                    .contains("a=x-nv-video[0].maxNumReferenceFrames:1 \r\n"),
+                "expected 1 reference frame for format 0x{format:x}, got:\n{}",
+                sdp.text
+            );
+            assert!(
+                sdp.text
+                    .contains("a=x-nv-video[0].videoEncoderSlicesPerFrame:1 \r\n"),
+                "expected 1 slice/frame for format 0x{format:x}, got:\n{}",
+                sdp.text
+            );
+        }
+
+        // AV1 keeps RFI enabled.
+        assert!(decoder_supports_rfi(VIDEO_FORMAT_AV1_MAIN8, caps));
     }
 }
