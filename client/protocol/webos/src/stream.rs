@@ -434,6 +434,13 @@ const REASON_WAIT: Duration = Duration::from_secs(5);
 /// answer it goes on.
 const WHO_PLAYS_WAIT: Duration = Duration::from_millis(1500);
 
+/// Minimum interval between outbound `REQUEST_IDR_FRAME` control messages on webOS.
+/// High-bitrate 4K120 streams can overflow NDL/Starfish's internal video buffer (`BufferFull`),
+/// and non-RFI recovery (H.264, or HEVC with single reference frame) falls back to IDR on loss;
+/// capping requests to one every 1500 ms breaks `BufferFull` -> IDR feedback loops and keeps the
+/// shared ENet control channel clear for gamepad input.
+const WEBOS_IDR_REQUEST_INTERVAL: Duration = Duration::from_millis(1500);
+
 /// Reads what `ask` answers within `wait`; it ends on its own when it takes longer.
 fn answer_within<T: Send + 'static>(
     wait: Duration,
@@ -1304,6 +1311,7 @@ fn connect(
         receive_decode_priority: true,
         unbatched_input: true,
         decode_queue_bound: 2,
+        idr_request_interval: WEBOS_IDR_REQUEST_INTERVAL,
         timeline,
         input_only: role == AppRole::InputOnly,
         remote_monitor: role == AppRole::RemoteMonitor,
@@ -2133,5 +2141,14 @@ mod tests {
         let legacy_video = webos_video_capabilities(true);
         assert_eq!(legacy_video & CAPABILITY_DIRECT_SUBMIT, 0);
         assert_eq!(webos_audio_capabilities(true) & CAPABILITY_DIRECT_SUBMIT, 0);
+    }
+
+    #[test]
+    fn webos_throttles_idr_requests_to_1500_ms() {
+        assert_eq!(WEBOS_IDR_REQUEST_INTERVAL, Duration::from_millis(1500));
+        assert_eq!(
+            SessionConfig::default().idr_request_interval,
+            Duration::ZERO
+        );
     }
 }
